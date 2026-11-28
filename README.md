@@ -32,22 +32,22 @@ Put the binary on your `PATH` so agents can run `tidewave_cli`, for example `ln 
 
 ## Skill Install (symlink workflow)
 
-The repo ships a usage skill at `skills/tidewave-cli-usage/`. Symlink it so it stays in sync with the repo.
+The repo ships a usage skill at `skills/tidewave-cli-usage/`. Symlink it from your checkout so it stays in sync with the repo.
 
-Claude Code:
+`~/.agents/skills` is the harness-neutral location; Codex reads it:
+
+```sh
+mkdir -p ~/.agents/skills
+ln -sfn /path/to/tidewave_cli/skills/tidewave-cli-usage ~/.agents/skills/tidewave-cli-usage
+```
+
+Claude Code reads `~/.claude/skills`:
 
 ```sh
 ln -sfn /path/to/tidewave_cli/skills/tidewave-cli-usage ~/.claude/skills/tidewave-cli-usage
 ```
 
-Codex:
-
-```sh
-mkdir -p ~/.codex/skills
-ln -s ~/.codex/tidewave_cli/skills ~/.codex/skills/tidewave
-```
-
-Then restart Codex so it refreshes skill discovery. Detailed steps: [`.codex/INSTALL.md`](.codex/INSTALL.md).
+Restart the agent so it picks up the skill. Codex details: [`.codex/INSTALL.md`](.codex/INSTALL.md).
 
 ## Usage
 

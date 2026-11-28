@@ -1,6 +1,6 @@
 ---
 name: tidewave-cli-usage
-description: For Elixir/Phoenix/Ash development in worktree or non-MCP contexts. Provides CLI commands (via tidewave_cli) for live code evaluation, module navigation, SQL execution, schema introspection, and documentation access. Use when MCP tools are unavailable or port changes per worktree.
+description: For Elixir/Phoenix/Ash development against a running dev server, from the shell. Provides tidewave_cli commands for live code evaluation, module navigation, SQL execution, schema introspection, and documentation access. Use when Tidewave MCP tools are unavailable, or in a worktree, where the port and the server behind it may belong to another checkout.
 ---
 
 # tidewave_cli
@@ -25,7 +25,7 @@ server_dir=$(tidewave_cli --port <port> eval 'IO.puts(File.cwd!()); IEx.dont_dis
 
 If it doesn't print that, start a server for your checkout on a free port as the project's docs say, or ask the user. Outside git, compare `server_dir` with `pwd -P` of the project root. If the repository holds several apps, also check that `server_dir` is your app's directory.
 
-Connection refused: check the address, then start the server per the project's docs or ask the user. Tidewave MCP tools in your session only substitute when their URL is this server.
+Connection refused: check the address, then start the server per the project's docs or ask the user. Tidewave MCP tools in your session are fine to use instead, but only if their URL is this server.
 
 ## 2. Commands
 
@@ -37,7 +37,7 @@ Connection refused: check the address, then start the server per the project's d
 | `sql '<query>'` | Run SQL on the app's repo; `$1` params via `--args`; `sql -` reads stdin |
 | `logs` | Recent log entries; `--tail`, `--level error`, `--grep <regex>` |
 | `schemas` / `ash` | List Ecto schemas / Ash domains and resources |
-| `tools` / `call <tool> --json '{...}'` | List the server's tools; call one without a dedicated command |
+| `tools` / `call <tool> --json '{...}'` | List the server's tools; call one without a dedicated command; `--json -` reads stdin |
 
 Quote code as one argument; code starting with `-` goes after `--`. For multi-line code use a quoted heredoc:
 
@@ -62,11 +62,12 @@ This is the developer's live dev environment and database. Stay read-only unless
 
 ## 5. Reading eval output
 
-- The result is inspected: collections are cut at 50 items, strings print quoted and are cut at 4096 characters (`"..." <> ...`), and non-text binaries show as `<<...>>`. `--limit infinity` lifts both limits.
-- For readable text use `IO.puts`, e.g. `x |> inspect(limit: :infinity, printable_limit: :infinity, pretty: true) |> IO.puts()`. Avoid `IO.inspect`: it prints the value under `IO:` and again, truncated, as `Result:`.
-- If the code raises, throws or doesn't compile, eval exits 1 with the error on stderr; earlier output, including a compile error's diagnostic (`undefined variable "foo"`), stays on stdout. One exception: if the result can't be encoded (e.g. raising with invalid UTF-8), Tidewave returns only the error and earlier output is lost.
+- The result is inspected: collections are cut at 50 items, strings print quoted and are cut at 4096 characters (`"..." <> ...`), and non-text binaries show as `<<...>>`. `--limit <n>` raises the item limit; `--limit infinity` lifts both limits.
+- For text without quotes and escapes, such as a long multi-line string, print it and hide the result: `IO.puts(text); IEx.dont_display_result()`. Otherwise, when the code prints, the output has an `IO:` section followed by `Result:` (`:ok` after `IO.puts`). Avoid `IO.inspect`: it prints the value under `IO:` and again, truncated, as `Result:`.
+- If the code raises, throws or doesn't compile, eval exits 1 with the error on stderr; earlier output, including a compile error's diagnostic (`undefined variable "foo"`), stays on stdout.
 - `tidewave_cli:<N>` in a trace or diagnostic is line N of your code; frames below the first `deps/tidewave/.../eval.ex` frame are Tidewave's evaluator.
-- `--plain` sends the code as written and prints Tidewave's raw output with the app's inspect settings; it exits 0 even when the code raises.
+- Rarely, a result Tidewave can't encode (such as an exception message that isn't valid UTF-8) comes back as an error alone, and earlier output is lost.
+- `--plain` shows exactly what an MCP client would get: the code is sent as written and Tidewave's raw output is printed with the app's inspect settings. It exits 0 even when the code raises.
 
 ## 6. Code reloading
 

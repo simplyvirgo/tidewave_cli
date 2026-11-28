@@ -1,50 +1,36 @@
-# Installing tidewave_cli skill for Codex
+# Installing the tidewave_cli skill for Codex
 
-Enable native skill discovery in Codex with one directory symlink.
+Codex discovers skills in `~/.agents/skills`, which other harnesses can share. Link the skill from your tidewave_cli checkout so it stays in sync with the repo.
 
-## Prerequisites
+## Install
 
-- Git
-- Codex
+```bash
+mkdir -p ~/.agents/skills
+ln -sfn /path/to/tidewave_cli/skills/tidewave-cli-usage ~/.agents/skills/tidewave-cli-usage
+```
 
-## Installation
+The skill calls the `tidewave_cli` binary, so build it in the checkout (`go build -o tidewave_cli`) and put it on your `PATH`, for example `ln -s /path/to/tidewave_cli/tidewave_cli ~/.local/bin/tidewave_cli`.
 
-1. Clone the repository:
-   ```bash
-   git clone <repo-url> ~/.codex/tidewave_cli
-   ```
-
-2. Create the skills symlink:
-   ```bash
-   mkdir -p ~/.codex/skills
-   ln -s ~/.codex/tidewave_cli/skills ~/.codex/skills/tidewave
-   ```
-
-   If the link already exists and you want to replace it:
-   ```bash
-   ln -sfn ~/.codex/tidewave_cli/skills ~/.codex/skills/tidewave
-   ```
-
-3. Restart Codex to refresh skill discovery.
+Restart Codex to refresh skill discovery.
 
 ## Verify
 
 ```bash
-ls -la ~/.codex/skills/tidewave
+ls -la ~/.agents/skills/tidewave-cli-usage
 ```
 
-You should see a symlink pointing to `~/.codex/tidewave_cli/skills`.
+You should see a symlink pointing to the checkout's `skills/tidewave-cli-usage`.
 
 ## Updating
 
-```bash
-cd ~/.codex/tidewave_cli && git pull
-```
+Pull the checkout and rebuild the binary; the skill updates through the symlink.
 
-Skills update through the symlink path.
+```bash
+cd /path/to/tidewave_cli && git pull && go build -o tidewave_cli
+```
 
 ## Uninstall
 
 ```bash
-rm ~/.codex/skills/tidewave
+rm ~/.agents/skills/tidewave-cli-usage
 ```
