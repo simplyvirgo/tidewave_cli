@@ -1,30 +1,27 @@
 ---
 name: tidewave-cli-usage
-description: CRITICAL for ALL Elixir/Phoenix/Ash development work. Invoke when working with Elixir code, Ecto schemas, Ash resources, Phoenix applications, or databases in Elixir projects. Provides CLI tools for live code evaluation (via IEx), instant module navigation, direct SQL execution, schema introspection, and documentation access.
+description: For Elixir/Phoenix/Ash development in worktree or non-MCP contexts. Provides CLI commands (via tidewave_cli) for live code evaluation, module navigation, SQL execution, schema introspection, and documentation access. Use when MCP tools are unavailable or port changes per worktree.
 ---
 
 ## Tidewave CLI — Elixir Runtime Tools
 
-### Policy
-
-Use `tidewave_cli` as the single Tidewave interface in this repo.
-
 ### When to Use
 
-Use `tidewave_cli` for Tidewave runtime introspection (eval, logs, docs, source, SQL, schemas, search, ash), especially when worktree-specific ports are required.
+Use `tidewave_cli` when Tidewave MCP tools are not available in the session (worktree agents, non-MCP setups, or when the port changes per worktree). It talks to the Tidewave server inside the running Phoenix app.
 
 ### Preflight
 
 - `command -v tidewave_cli`
 - `tidewave_cli --version`
-- Optional connectivity check: `tidewave_cli schemas --host localhost --port 4001`
+- Connectivity check: `tidewave_cli tools --port 4001` (lists the tools this server provides)
 
 ### Command Syntax
 
-- Use `tidewave_cli <command> [command flags] [global flags]`.
-- Put global flags after the subcommand.
-- Invalid: `tidewave_cli --host localhost schemas`
-- Valid: `tidewave_cli schemas --host localhost --port 4001`
+`tidewave_cli [connection flags] <command> [flags] <arg>`
+
+- Flags can go before or after the argument: `tidewave_cli eval 'Enum.sum(arguments)' --args '[1,2,3]'`
+- Connection flags can go before or after the command: `tidewave_cli --port 4001 schemas` or `tidewave_cli schemas --port 4001`
+- Quote code and queries as one argument. If code starts with `-`, put `--` before it: `tidewave_cli eval -- '-1 + 2'`
 
 ### Available Commands
 
@@ -36,12 +33,23 @@ Use `tidewave_cli` for Tidewave runtime introspection (eval, logs, docs, source,
 | `docs` | Get module/function docs | `tidewave_cli docs "Phoenix.Controller.render/3"` |
 | `sql` | Execute SQL queries | `tidewave_cli sql 'SELECT * FROM users' [--args '[1]'] [--repo MyApp.Repo]` |
 | `schemas` | List Ecto schemas | `tidewave_cli schemas` |
-| `search` | Search Hex package docs | `tidewave_cli search "genserver" [--packages phoenix,ecto]` |
-| `ash` | List Ash resources | `tidewave_cli ash` |
+| `ash` | List Ash domains and resources | `tidewave_cli ash` |
+| `tools` | List the server's tools and parameters | `tidewave_cli tools [--json]` |
+| `call` | Call any tool with JSON arguments | `tidewave_cli call <tool> --json '{...}' [--raw] [--timeout 60000]` |
 
-### Global Flags
+`schemas` and `ash` run a discovery snippet through `eval`; Tidewave no longer has dedicated tools for them.
 
-All commands accept: `--port` (default: 4000 or `TIDEWAVE_PORT`), `--host` (default: localhost or `TIDEWAVE_HOST`), `--path` (default: /tidewave/mcp or `TIDEWAVE_PATH`).
+### Connection Flags
+
+All commands accept `--port` (default: 4000 or `TIDEWAVE_PORT`), `--host` (default: localhost or `TIDEWAVE_HOST`), `--path` (default: /tidewave/mcp or `TIDEWAVE_PATH`).
+
+### Exit Codes
+
+- `0` success
+- `1` tool error, server error, or connection failure (message on stderr)
+- `2` usage error
+
+`eval` exits `0` even when the evaluated code raises; the exception and stacktrace are the output. Check the output, not just the exit code.
 
 ### Tool Usage Hierarchy
 
@@ -52,7 +60,7 @@ All commands accept: `--port` (default: 4000 or `TIDEWAVE_PORT`), `--host` (defa
 - WRONG: `bash: mix run -e "IO.inspect(MyModule.function())"`
 - RIGHT: `bash: tidewave_cli eval 'IO.inspect(MyModule.function())'`
 
-Test function behavior, explore modules, access IEx helpers, capture IO output, pass arguments with `--args`, set custom timeout for long-running operations.
+Test function behavior, explore modules, access IEx helpers, capture IO output, pass arguments with `--args`, set a custom timeout for long-running operations with `--timeout` (milliseconds; the CLI waits that long plus 15s, at least 60s).
 
 #### 2. Source Code Navigation — tidewave_cli source First
 
@@ -68,19 +76,25 @@ Before using Grep/Glob/Read for Elixir code:
 
 #### 3. Database Operations — Direct SQL
 
+- `tidewave_cli schemas` — list all Ecto schemas first
 - `tidewave_cli sql 'SELECT * FROM users LIMIT 10'` — run SQL directly
 - `tidewave_cli sql 'SELECT * FROM users WHERE id = $1' --args '[1]'` — parameterized
-- `tidewave_cli schemas` — list all Ecto schemas first
-- Auto-detects available Ecto repositories; use `--repo` only to target a specific one
+- Uses the first configured Ecto repo; use `--repo` only to target a specific one
 
-#### 4. Dependency Documentation
+#### 4. Ash Resources
 
-- `tidewave_cli search "genserver" --packages phoenix,ecto` — search Hex docs
-- Searches project dependencies by default; use `--packages` to narrow scope
+- `tidewave_cli ash` — list domains and their resources
+- Then introspect with eval: `tidewave_cli eval 'Ash.Resource.Info.attributes(MyApp.MyResource)'`, `Ash.Resource.Info.actions/1`, `Ash.Resource.Info.relationships/1`, `Spark.extensions/1`
 
 #### 5. Error Diagnosis
 
 - `tidewave_cli logs --tail 20 --grep "error"` — recent error logs
+
+#### 6. Other Tools
+
+- `tidewave_cli tools` — see what this Tidewave version provides
+- `tidewave_cli call <tool> --json '{...}'` — call a tool that has no dedicated command
+- `--raw` prints the full MCP result as JSON, including non-text content such as images
 
 ### Workflow Patterns
 
@@ -127,9 +141,11 @@ Before using Grep/Glob/Read for Elixir code:
 - Results limited to 50 rows — use LIMIT/OFFSET
 - Use parameterized queries: `tidewave_cli sql 'SELECT * FROM users WHERE id = $1' --args '[123]'`
 
-### Port Configuration
+### Port and Host Configuration
 
 In worktree scenarios, the Phoenix server may run on a different port. Set it with:
-- `--port 4001` on each command, e.g. `tidewave_cli schemas --host localhost --port 4001`
+- `--port 4001` on each command
 - `export TIDEWAVE_PORT=4001` for the session
 - Optional session defaults: `export TIDEWAVE_HOST=localhost` and `export TIDEWAVE_PATH=/tidewave/mcp`
+
+IP addresses, `localhost` and `*.localhost` always work. Other hostnames get HTTP 403 unless the app allows them (the Phoenix endpoint's host by default, or Tidewave's `allowed_origins` when set); the CLI prints the server's message, which names the option to set.

@@ -1,16 +1,19 @@
 # Testing Guide
 
-Integration tests for tidewave_cli against a live Tidewave server.
-
-## Prerequisites
-
-- A running Phoenix application with Tidewave at `localhost:4000/tidewave/mcp`
-
 ## Running Tests
 
 ```sh
 go test -v
 ```
+
+There are two kinds of tests:
+
+- **Offline tests** (`cli_test.go`) run against a fake server (`httptest`) and always run. They cover error handling, flag parsing, output and the commands' request payloads.
+- **Integration tests** (`integration_test.go`) run against a live Tidewave server. They are skipped when the server is unreachable.
+
+## Integration Test Prerequisites
+
+- A running Phoenix application with Tidewave 0.9.x at `localhost:4000/tidewave/mcp`
 
 To use a different port:
 
@@ -18,45 +21,47 @@ To use a different port:
 TIDEWAVE_PORT=4001 go test -v
 ```
 
-If the Tidewave server is not reachable, the test runner will print a message and exit — no tests will be marked as failed or skipped.
+To fail instead of skip when the server is unreachable:
+
+```sh
+TIDEWAVE_REQUIRE_SERVER=1 go test -v
+```
+
+The integration tests evaluate harmless code, run `SELECT` queries, read docs and source locations, and write one `Logger.info` marker line to the app's log.
 
 ## What's Covered
 
-The test suite in `integration_test.go` covers:
-
 | Test | What it verifies |
 |------|------------------|
-| `TestEval` | Basic arithmetic, arguments passing, timeout, error handling, string output |
+| `TestClient*`, `TestToolResultNonTextContent`, `TestRequestTimeout`, `TestOversizedResponse` | JSON-RPC errors on HTTP 400, plain-text 403s, truncated error bodies, tool errors, non-text content, client timeout, 10 MB response cap |
+| `TestParseArgsInterleaved`, `TestGlobalFlagsBeforeCommand`, `TestLocalFlagOverridesGlobal`, `TestExtraPositionalRejected` | Flags before/after arguments and commands, `--`, extra arguments |
+| `TestEvalCommandSendsFlagsAfterCode`, `TestJSONArrayArgsStrict`, `TestEmptyArgsRejected`, `TestEvalHTTPTimeout`, `TestCommandHTTPTimeouts`, `TestTimeoutValidation`, `TestToolErrorExitCode` | Eval/SQL payloads, exact large integers, strict JSON, HTTP timeouts per command, timeout bounds, exit codes |
+| `TestCallCommand`, `TestCallRejectsNonObjectJSON`, `TestCallRawToolError`, `TestToolsCommand`, `TestToolsJSON` | `call` and `tools` commands |
+| `TestSchemasCommandSendsSnippet`, `TestAshCommandSendsSnippet`, `TestSnippetCommandErrors`, `TestSnippetOutput` | `schemas`/`ash` snippet payloads, error paths and output parsing |
+| `TestCommandHelp`, `TestMissingPositional`, `TestUnknownFlag`, `TestEnvFallbackAndFlagPrecedence`, `TestTruncateKeepsUTF8Valid`, `TestTripleDashNotAGlobalFlag` | Help output, usage errors, env vars, error truncation |
+| `TestRemovedSearchCommand`, `TestUsageListsOnlyCurrentCommands` | Removed commands stay out of the help text |
+| `TestEval`, `TestEvalCommandFlagsAfterCode` | Live eval: arguments, timeout, exceptions, server-side timeout |
 | `TestLogs` | Default tail, grep filtering, level filtering |
-| `TestSourceLocation` | App module resolution, stdlib rejection (expected error) |
+| `TestSourceLocation` | Dependency module, `dep:` reference, stdlib rejection |
 | `TestDocs` | Module docs, function/arity docs |
-| `TestSQL` | Basic query, parameterized queries |
-| `TestSchemas` | Non-empty schema list |
-| `TestSearch` | Basic hex search, packages filter |
-| `TestAsh` | Ash resource listing (may be empty if app doesn't use Ash) |
-| `TestConnectionOverride` | Wrong port produces connection error |
+| `TestSQL` | Basic query, parameterized query |
+| `TestSchemasShortcut` | Output format; every listed module is a real schema and its location matches `source` (skipped if the app has no schemas) |
+| `TestAshShortcut` | Domain/resource listing (skipped if the app doesn't use Ash) |
+| `TestTools`, `TestCall` | Live `tools/list`, `call` with and without `--raw` |
+| `TestUnknownTool` | A removed tool surfaces as "not available" |
+| `TestConnectionOverride` | `--host`/`--port` reach a closed port and produce a connection error |
 
 ## Tidewave Compatibility Check
 
-If tests start failing after a Tidewave update, inspect the current tool schemas:
+If tests start failing after a Tidewave update, compare the server's tools with the mapping in `CLAUDE.md`:
 
 ```sh
-curl -s -X POST http://localhost:4000/tidewave/mcp \
-  -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
-  | python3 -c "
-import sys, json
-data = json.load(sys.stdin)
-for t in data['result']['tools']:
-    props = t.get('inputSchema', {}).get('properties', {})
-    req = t.get('inputSchema', {}).get('required', [])
-    print(f\"{t['name']}: params={list(props.keys())}, required={req}\")
-"
+tidewave_cli tools
 ```
 
-Compare against the mapping in `CLAUDE.md`. Common breaking changes:
-- Tool renamed (e.g. `project_eval` → `eval_code`)
-- Parameter renamed (e.g. `q` → `query` or vice versa)
-- Parameter type changed (e.g. `packages` from array to string)
+Common breaking changes:
+- Tool removed or renamed (the CLI reports `tool "x" is not available on this Tidewave server`)
+- Parameter renamed or its type changed (`Invalid arguments for tool`)
 - New required parameters added
 - Endpoint path changed (e.g. `/tidewave/mcp` → `/mcp`)
+- `project_eval` stops accepting `json: true`, which `schemas` and `ash` rely on (they report `unexpected project_eval output`)

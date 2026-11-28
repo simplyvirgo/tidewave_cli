@@ -1,362 +1,467 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
-	"os"
+	"io"
+	"sort"
 	"strings"
+	"time"
 )
 
-func cmdLogs(args []string) {
-	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: tidewave logs [flags]\n\nFetch logs from the running application.\n\nFlags:\n")
-		fs.PrintDefaults()
+// conn holds connection flags. Values left empty fall back to env vars and
+// defaults in resolveServerURL.
+type conn struct {
+	host, port, path string
+}
+
+func (c *conn) register(fs *flag.FlagSet, defaults conn) {
+	fs.StringVar(&c.host, "host", defaults.host, "server host (env: TIDEWAVE_HOST, default: localhost)")
+	fs.StringVar(&c.port, "port", defaults.port, "server port (env: TIDEWAVE_PORT, default: 4000)")
+	fs.StringVar(&c.path, "path", defaults.path, "MCP endpoint path (env: TIDEWAVE_PATH, default: /tidewave/mcp)")
+}
+
+func (c conn) url() string { return resolveServerURL(c.host, c.port, c.path) }
+
+// env is what every command runs with.
+type env struct {
+	stdout, stderr io.Writer
+	global         conn // connection flags given before the subcommand
+}
+
+type command struct {
+	name    string
+	args    string // positional args, for usage text
+	summary string
+	run     func(e env, args []string) int
+}
+
+// commands is set in init to avoid an initialization cycle
+// (command funcs look themselves up for usage text).
+var commands []command
+
+func init() {
+	commands = []command{
+		{"eval", "<code>", "Evaluate Elixir code in the running application", cmdEval},
+		{"logs", "", "Fetch recent application logs", cmdLogs},
+		{"source", "<reference>", "Find the source location of a module, function, or dependency", cmdSource},
+		{"docs", "<reference>", "Look up documentation for a module, function, or callback", cmdDocs},
+		{"sql", "<query>", "Execute a SQL query via Ecto", cmdSQL},
+		{"schemas", "", "List Ecto schemas in the application (runs eval)", cmdSchemas},
+		{"ash", "", "List Ash domains and their resources (runs eval)", cmdAsh},
+		{"tools", "", "List the tools the Tidewave server provides", cmdTools},
+		{"call", "<tool>", "Call any Tidewave tool with JSON arguments", cmdCall},
+	}
+}
+
+func findCommand(name string) *command {
+	for i := range commands {
+		if commands[i].name == name {
+			return &commands[i]
+		}
+	}
+	return nil
+}
+
+func newFlagSet(e env, name string) (*flag.FlagSet, *conn) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(e.stderr)
+	// parseCommand prints usage itself: to stdout for --help, stderr otherwise.
+	fs.Usage = func() {}
+	c := &conn{}
+	c.register(fs, e.global)
+	return fs, c
+}
+
+func printCommandUsage(w io.Writer, fs *flag.FlagSet) {
+	cmd := findCommand(fs.Name())
+	usage := "tidewave_cli " + cmd.name + " [flags]"
+	if cmd.args != "" {
+		usage += " " + cmd.args
+	}
+	fmt.Fprintf(w, "Usage: %s\n\n%s.\n\nFlags:\n", usage, cmd.summary)
+	out := fs.Output()
+	fs.SetOutput(w)
+	fs.PrintDefaults()
+	fs.SetOutput(out)
+}
+
+// parseArgs parses flags anywhere on the command line (the standard flag
+// package stops at the first positional argument) and returns positionals.
+// Everything after a literal "--" is treated as positional.
+func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positionals []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		rest := fs.Args()
+		if endedWithTerminator(fs, args[:len(args)-len(rest)]) {
+			return append(positionals, rest...), nil
+		}
+		if len(rest) == 0 {
+			return positionals, nil
+		}
+		positionals = append(positionals, rest[0])
+		args = rest[1:]
+	}
+}
+
+// endedWithTerminator reports whether the flag package stopped parsing
+// consumed at a "--" terminator, as opposed to a "--" that was a flag's value
+// (e.g. --path --).
+func endedWithTerminator(fs *flag.FlagSet, consumed []string) bool {
+	for i := 0; i < len(consumed); i++ {
+		a := consumed[i]
+		if a == "--" {
+			return i == len(consumed)-1
+		}
+		name, _, hasValue := strings.Cut(trimFlagDashes(a), "=")
+		if hasValue {
+			continue
+		}
+		if f := fs.Lookup(name); f != nil {
+			if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+				continue
+			}
+			i++ // skip the flag's value
+		}
+	}
+	return false
+}
+
+// decodeJSONStrict decodes exactly one JSON value, keeping numbers exact
+// (json.Number) so large integers survive re-encoding.
+func decodeJSONStrict(value string, v any) error {
+	dec := json.NewDecoder(strings.NewReader(value))
+	dec.UseNumber()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if err := dec.Decode(&json.RawMessage{}); err != io.EOF {
+		return errors.New("unexpected data after the JSON value")
+	}
+	return nil
+}
+
+// parseCommand parses args and checks the positional count.
+func parseCommand(e env, fs *flag.FlagSet, args []string, wantPositional int) ([]string, int, bool) {
+	positionals, err := parseArgs(fs, args)
+	if errors.Is(err, flag.ErrHelp) {
+		printCommandUsage(e.stdout, fs)
+		return nil, 0, false
+	}
+	if err != nil {
+		// The flag package has already printed the error.
+		fmt.Fprintln(e.stderr)
+		printCommandUsage(e.stderr, fs)
+		return nil, 2, false
+	}
+	if len(positionals) != wantPositional {
+		if len(positionals) > wantPositional {
+			fmt.Fprintf(e.stderr, "Error: unexpected argument %q (quote code and queries as a single argument)\n\n", positionals[wantPositional])
+		} else {
+			fmt.Fprintf(e.stderr, "Error: missing %s\n\n", findCommand(fs.Name()).args)
+		}
+		printCommandUsage(e.stderr, fs)
+		return nil, 2, false
+	}
+	return positionals, 0, true
+}
+
+// flagGiven reports whether the flag was set on the command line, so an
+// explicitly empty value is validated rather than treated as omitted.
+func flagGiven(fs *flag.FlagSet, name string) bool {
+	given := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			given = true
+		}
+	})
+	return given
+}
+
+// trimFlagDashes strips the one or two leading dashes the flag package accepts.
+func trimFlagDashes(a string) string {
+	if strings.HasPrefix(a, "--") {
+		return a[2:]
+	}
+	return strings.TrimPrefix(a, "-")
+}
+
+// maxTimeoutMS bounds --timeout values (one day) so they can't overflow.
+const maxTimeoutMS = 24 * 60 * 60 * 1000
+
+func parseJSONArray(flagName, value string) ([]any, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, fmt.Errorf("invalid JSON array for --%s: empty value", flagName)
+	}
+	var parsed []any
+	if err := decodeJSONStrict(value, &parsed); err != nil {
+		return nil, fmt.Errorf("invalid JSON array for --%s: %v", flagName, err)
+	}
+	if parsed == nil {
+		return nil, fmt.Errorf("invalid JSON array for --%s: got null", flagName)
+	}
+	return parsed, nil
+}
+
+// printToolResult prints a tool's text output and returns the exit code.
+func printToolResult(e env, result *ToolResult, err error) int {
+	if err != nil {
+		fmt.Fprintf(e.stderr, "Error: %v\n", err)
+		return 1
+	}
+	text := result.Text()
+	if result.IsError {
+		fmt.Fprintln(e.stderr, text)
+		return 1
+	}
+	if !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	fmt.Fprint(e.stdout, text)
+	return 0
+}
+
+func runTool(e env, c *conn, tool string, arguments map[string]any, timeout time.Duration) int {
+	result, err := CallToolResult(c.url(), tool, arguments, timeout)
+	return printToolResult(e, result, err)
+}
+
+// evalHTTPTimeout gives the server time to finish an eval before the client
+// gives up: the eval timeout plus a margin, never below the default.
+func evalHTTPTimeout(evalTimeoutMS int) time.Duration {
+	t := time.Duration(evalTimeoutMS)*time.Millisecond + 15*time.Second
+	if t < defaultHTTPTimeout {
+		return defaultHTTPTimeout
+	}
+	return t
+}
+
+func cmdEval(e env, args []string) int {
+	fs, c := newFlagSet(e, "eval")
+	argsJSON := fs.String("args", "", "arguments as a JSON array, available to the code as the arguments variable")
+	timeout := fs.Int("timeout", 0, "evaluation timeout in milliseconds (server default: 30000)")
+	pos, code, ok := parseCommand(e, fs, args, 1)
+	if !ok {
+		return code
 	}
 
-	host := fs.String("host", "", "server host")
-	port := fs.String("port", "", "server port")
-	path := fs.String("path", "", "server path")
-	tail := fs.Int("tail", 20, "number of log lines to retrieve")
-	grep := fs.String("grep", "", "filter logs by pattern")
-	level := fs.String("level", "", "filter logs by level")
+	arguments := map[string]any{"code": pos[0]}
+	if flagGiven(fs, "args") {
+		parsed, err := parseJSONArray("args", *argsJSON)
+		if err != nil {
+			fmt.Fprintf(e.stderr, "Error: %v\n", err)
+			return 2
+		}
+		arguments["arguments"] = parsed
+	}
+	if *timeout < 0 || *timeout > maxTimeoutMS {
+		fmt.Fprintf(e.stderr, "Error: --timeout must be between 0 and %d milliseconds\n", maxTimeoutMS)
+		return 2
+	}
+	if *timeout > 0 {
+		arguments["timeout"] = *timeout
+	}
+	return runTool(e, c, "project_eval", arguments, evalHTTPTimeout(*timeout))
+}
 
-	if err := fs.Parse(args); err != nil {
-		os.Exit(1)
+func cmdLogs(e env, args []string) int {
+	fs, c := newFlagSet(e, "logs")
+	tail := fs.Int("tail", 20, "number of log entries to return from the end of the log")
+	grep := fs.String("grep", "", "filter logs by a case-insensitive regular expression")
+	level := fs.String("level", "", "filter by level: emergency, alert, critical, error, warning, notice, info, debug")
+	if _, code, ok := parseCommand(e, fs, args, 0); !ok {
+		return code
 	}
 
-	arguments := map[string]any{
-		"tail": *tail,
-	}
+	arguments := map[string]any{"tail": *tail}
 	if *grep != "" {
 		arguments["grep"] = *grep
 	}
 	if *level != "" {
 		arguments["level"] = *level
 	}
-
-	serverURL := resolveServerURL(*host, *port, *path)
-	result, isError, err := CallTool(serverURL, "get_logs", arguments)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	if isError {
-		fmt.Fprintln(os.Stderr, result)
-		os.Exit(1)
-	}
-	if !strings.HasSuffix(result, "\n") {
-		result += "\n"
-	}
-	fmt.Print(result)
-	os.Exit(0)
+	return runTool(e, c, "get_logs", arguments, defaultHTTPTimeout)
 }
 
-func cmdSource(args []string) {
-	fs := flag.NewFlagSet("source", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: tidewave source [flags] <reference>\n\nGet source location for a module, function, or dependency.\n\nFlags:\n")
-		fs.PrintDefaults()
+func cmdSource(e env, args []string) int {
+	fs, c := newFlagSet(e, "source")
+	pos, code, ok := parseCommand(e, fs, args, 1)
+	if !ok {
+		return code
 	}
-
-	host := fs.String("host", "", "server host")
-	port := fs.String("port", "", "server port")
-	path := fs.String("path", "", "server path")
-
-	if err := fs.Parse(args); err != nil {
-		os.Exit(1)
-	}
-
-	if len(fs.Args()) < 1 {
-		fs.Usage()
-		os.Exit(1)
-	}
-	reference := fs.Args()[0]
-
-	arguments := map[string]any{
-		"reference": reference,
-	}
-
-	serverURL := resolveServerURL(*host, *port, *path)
-	result, isError, err := CallTool(serverURL, "get_source_location", arguments)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	if isError {
-		fmt.Fprintln(os.Stderr, result)
-		os.Exit(1)
-	}
-	if !strings.HasSuffix(result, "\n") {
-		result += "\n"
-	}
-	fmt.Print(result)
-	os.Exit(0)
+	return runTool(e, c, "get_source_location", map[string]any{"reference": pos[0]}, defaultHTTPTimeout)
 }
 
-func cmdDocs(args []string) {
-	fs := flag.NewFlagSet("docs", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: tidewave docs [flags] <reference>\n\nGet documentation for a module, function, or callback.\n\nFlags:\n")
-		fs.PrintDefaults()
+func cmdDocs(e env, args []string) int {
+	fs, c := newFlagSet(e, "docs")
+	pos, code, ok := parseCommand(e, fs, args, 1)
+	if !ok {
+		return code
 	}
-
-	host := fs.String("host", "", "server host")
-	port := fs.String("port", "", "server port")
-	path := fs.String("path", "", "server path")
-
-	if err := fs.Parse(args); err != nil {
-		os.Exit(1)
-	}
-
-	if len(fs.Args()) < 1 {
-		fs.Usage()
-		os.Exit(1)
-	}
-	reference := fs.Args()[0]
-
-	arguments := map[string]any{
-		"reference": reference,
-	}
-
-	serverURL := resolveServerURL(*host, *port, *path)
-	result, isError, err := CallTool(serverURL, "get_docs", arguments)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	if isError {
-		fmt.Fprintln(os.Stderr, result)
-		os.Exit(1)
-	}
-	if !strings.HasSuffix(result, "\n") {
-		result += "\n"
-	}
-	fmt.Print(result)
-	os.Exit(0)
+	return runTool(e, c, "get_docs", map[string]any{"reference": pos[0]}, defaultHTTPTimeout)
 }
 
-func cmdEval(args []string) {
-	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: tidewave eval [flags] '<code>'\n\nEvaluate Elixir code in the running application.\n\nFlags:\n")
-		fs.PrintDefaults()
+func cmdSQL(e env, args []string) int {
+	fs, c := newFlagSet(e, "sql")
+	argsJSON := fs.String("args", "", "query parameters as a JSON array ($1, $2... in PostgreSQL)")
+	repo := fs.String("repo", "", "Ecto repo module (default: the first configured repo)")
+	pos, code, ok := parseCommand(e, fs, args, 1)
+	if !ok {
+		return code
 	}
 
-	host := fs.String("host", "", "server host")
-	port := fs.String("port", "", "server port")
-	path := fs.String("path", "", "server path")
-	argsJSON := fs.String("args", "", "arguments as a JSON array")
-	timeout := fs.Int("timeout", 0, "evaluation timeout in milliseconds")
-
-	if err := fs.Parse(args); err != nil {
-		os.Exit(1)
-	}
-
-	if len(fs.Args()) < 1 {
-		fs.Usage()
-		os.Exit(1)
-	}
-	code := fs.Args()[0]
-
-	arguments := map[string]any{
-		"code": code,
-	}
-	if *argsJSON != "" {
-		var parsed []any
-		if err := json.Unmarshal([]byte(*argsJSON), &parsed); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: invalid JSON for --args: %v\n", err)
-			os.Exit(1)
-		}
-		arguments["arguments"] = parsed
-	}
-	if *timeout != 0 {
-		arguments["timeout"] = *timeout
-	}
-
-	serverURL := resolveServerURL(*host, *port, *path)
-	result, isError, err := CallTool(serverURL, "project_eval", arguments)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	if isError {
-		fmt.Fprintln(os.Stderr, result)
-		os.Exit(1)
-	}
-	if !strings.HasSuffix(result, "\n") {
-		result += "\n"
-	}
-	fmt.Print(result)
-	os.Exit(0)
-}
-
-func cmdSQL(args []string) {
-	fs := flag.NewFlagSet("sql", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: tidewave sql [flags] '<query>'\n\nExecute a SQL query against the application database.\n\nFlags:\n")
-		fs.PrintDefaults()
-	}
-
-	host := fs.String("host", "", "server host")
-	port := fs.String("port", "", "server port")
-	path := fs.String("path", "", "server path")
-	argsJSON := fs.String("args", "", "query arguments as a JSON array")
-	repo := fs.String("repo", "", "Ecto repo module")
-
-	if err := fs.Parse(args); err != nil {
-		os.Exit(1)
-	}
-
-	if len(fs.Args()) < 1 {
-		fs.Usage()
-		os.Exit(1)
-	}
-	query := fs.Args()[0]
-
-	arguments := map[string]any{
-		"query": query,
-	}
-	if *argsJSON != "" {
-		var parsed []any
-		if err := json.Unmarshal([]byte(*argsJSON), &parsed); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: invalid JSON for --args: %v\n", err)
-			os.Exit(1)
+	arguments := map[string]any{"query": pos[0]}
+	if flagGiven(fs, "args") {
+		parsed, err := parseJSONArray("args", *argsJSON)
+		if err != nil {
+			fmt.Fprintf(e.stderr, "Error: %v\n", err)
+			return 2
 		}
 		arguments["arguments"] = parsed
 	}
 	if *repo != "" {
 		arguments["repo"] = *repo
 	}
-
-	serverURL := resolveServerURL(*host, *port, *path)
-	result, isError, err := CallTool(serverURL, "execute_sql_query", arguments)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	if isError {
-		fmt.Fprintln(os.Stderr, result)
-		os.Exit(1)
-	}
-	if !strings.HasSuffix(result, "\n") {
-		result += "\n"
-	}
-	fmt.Print(result)
-	os.Exit(0)
+	return runTool(e, c, "execute_sql_query", arguments, defaultHTTPTimeout)
 }
 
-func cmdSchemas(args []string) {
-	fs := flag.NewFlagSet("schemas", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: tidewave schemas [flags]\n\nList all Ecto schemas in the application.\n\nFlags:\n")
-		fs.PrintDefaults()
+func cmdSchemas(e env, args []string) int {
+	fs, c := newFlagSet(e, "schemas")
+	if _, code, ok := parseCommand(e, fs, args, 0); !ok {
+		return code
 	}
-
-	host := fs.String("host", "", "server host")
-	port := fs.String("port", "", "server port")
-	path := fs.String("path", "", "server path")
-
-	if err := fs.Parse(args); err != nil {
-		os.Exit(1)
-	}
-
-	arguments := map[string]any{}
-
-	serverURL := resolveServerURL(*host, *port, *path)
-	result, isError, err := CallTool(serverURL, "get_ecto_schemas", arguments)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	if isError {
-		fmt.Fprintln(os.Stderr, result)
-		os.Exit(1)
-	}
-	if !strings.HasSuffix(result, "\n") {
-		result += "\n"
-	}
-	fmt.Print(result)
-	os.Exit(0)
+	return runSnippet(e, c, schemasSnippet)
 }
 
-func cmdSearch(args []string) {
-	fs := flag.NewFlagSet("search", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: tidewave search [flags] '<query>'\n\nSearch package documentation.\n\nFlags:\n")
-		fs.PrintDefaults()
+func cmdAsh(e env, args []string) int {
+	fs, c := newFlagSet(e, "ash")
+	if _, code, ok := parseCommand(e, fs, args, 0); !ok {
+		return code
 	}
-
-	host := fs.String("host", "", "server host")
-	port := fs.String("port", "", "server port")
-	path := fs.String("path", "", "server path")
-	packages := fs.String("packages", "", "comma-separated package names to search")
-
-	if err := fs.Parse(args); err != nil {
-		os.Exit(1)
-	}
-
-	if len(fs.Args()) < 1 {
-		fs.Usage()
-		os.Exit(1)
-	}
-	query := fs.Args()[0]
-
-	arguments := map[string]any{
-		"q": query,
-	}
-	if *packages != "" {
-		arguments["packages"] = strings.Split(*packages, ",")
-	}
-
-	serverURL := resolveServerURL(*host, *port, *path)
-	result, isError, err := CallTool(serverURL, "search_package_docs", arguments)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	if isError {
-		fmt.Fprintln(os.Stderr, result)
-		os.Exit(1)
-	}
-	if !strings.HasSuffix(result, "\n") {
-		result += "\n"
-	}
-	fmt.Print(result)
-	os.Exit(0)
+	return runSnippet(e, c, ashSnippet)
 }
 
-func cmdAsh(args []string) {
-	fs := flag.NewFlagSet("ash", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: tidewave ash [flags]\n\nList all Ash resources in the application.\n\nFlags:\n")
-		fs.PrintDefaults()
+func cmdTools(e env, args []string) int {
+	fs, c := newFlagSet(e, "tools")
+	asJSON := fs.Bool("json", false, "print the full tools/list result as JSON")
+	if _, code, ok := parseCommand(e, fs, args, 0); !ok {
+		return code
 	}
 
-	host := fs.String("host", "", "server host")
-	port := fs.String("port", "", "server port")
-	path := fs.String("path", "", "server path")
-
-	if err := fs.Parse(args); err != nil {
-		os.Exit(1)
-	}
-
-	arguments := map[string]any{}
-
-	serverURL := resolveServerURL(*host, *port, *path)
-	result, isError, err := CallTool(serverURL, "get_ash_resources", arguments)
+	raw, err := Request(c.url(), "tools/list", map[string]any{}, defaultHTTPTimeout)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(e.stderr, "Error: %v\n", err)
+		return 1
 	}
-	if isError {
-		fmt.Fprintln(os.Stderr, result)
-		os.Exit(1)
+	if *asJSON {
+		return printJSON(e, raw)
 	}
-	if !strings.HasSuffix(result, "\n") {
-		result += "\n"
+
+	var list struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			InputSchema struct {
+				Properties map[string]struct {
+					Type json.RawMessage `json:"type"`
+				} `json:"properties"`
+				Required []string `json:"required"`
+			} `json:"inputSchema"`
+		} `json:"tools"`
 	}
-	fmt.Print(result)
-	os.Exit(0)
+	if err := json.Unmarshal(raw, &list); err != nil {
+		fmt.Fprintf(e.stderr, "Error: decoding tools/list: %v\n", err)
+		return 1
+	}
+	for _, t := range list.Tools {
+		required := map[string]bool{}
+		for _, r := range t.InputSchema.Required {
+			required[r] = true
+		}
+		names := make([]string, 0, len(t.InputSchema.Properties))
+		for name := range t.InputSchema.Properties {
+			names = append(names, name)
+		}
+		sort.Slice(names, func(i, j int) bool {
+			if required[names[i]] != required[names[j]] {
+				return required[names[i]]
+			}
+			return names[i] < names[j]
+		})
+		params := make([]string, 0, len(names))
+		for _, name := range names {
+			p := name
+			if typ := schemaType(t.InputSchema.Properties[name].Type); typ != "" {
+				p += ": " + typ
+			}
+			if !required[name] {
+				p += "?"
+			}
+			params = append(params, p)
+		}
+		fmt.Fprintf(e.stdout, "%s(%s)\n", t.Name, strings.Join(params, ", "))
+	}
+	return 0
+}
+
+func cmdCall(e env, args []string) int {
+	fs, c := newFlagSet(e, "call")
+	argsJSON := fs.String("json", "{}", "tool arguments as a JSON object")
+	raw := fs.Bool("raw", false, "print the full MCP result as JSON, including non-text content")
+	timeout := fs.Int("timeout", int(defaultHTTPTimeout/time.Millisecond), "how long to wait for the server, in milliseconds")
+	pos, code, ok := parseCommand(e, fs, args, 1)
+	if !ok {
+		return code
+	}
+
+	var arguments map[string]any
+	if err := decodeJSONStrict(*argsJSON, &arguments); err != nil || arguments == nil {
+		fmt.Fprintln(e.stderr, "Error: --json must be a JSON object, e.g. '{\"code\": \"1 + 1\"}'")
+		return 2
+	}
+	if *timeout <= 0 || *timeout > maxTimeoutMS {
+		fmt.Fprintf(e.stderr, "Error: --timeout must be between 1 and %d milliseconds\n", maxTimeoutMS)
+		return 2
+	}
+
+	result, err := CallToolResult(c.url(), pos[0], arguments, time.Duration(*timeout)*time.Millisecond)
+	if err != nil || !*raw {
+		return printToolResult(e, result, err)
+	}
+	if code := printJSON(e, result.Raw); code != 0 {
+		return code
+	}
+	if result.IsError {
+		return 1
+	}
+	return 0
+}
+
+// schemaType renders a JSON Schema "type", which is a string or an array of
+// strings (e.g. ["string", "null"]).
+func schemaType(raw json.RawMessage) string {
+	var one string
+	if json.Unmarshal(raw, &one) == nil {
+		return one
+	}
+	var many []string
+	if json.Unmarshal(raw, &many) == nil {
+		return strings.Join(many, "|")
+	}
+	return ""
+}
+
+func printJSON(e env, raw json.RawMessage) int {
+	var out bytes.Buffer
+	if err := json.Indent(&out, raw, "", "  "); err != nil {
+		fmt.Fprintf(e.stderr, "Error: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(e.stdout, out.String())
+	return 0
 }

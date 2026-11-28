@@ -2,67 +2,107 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
+	"strings"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 func main() {
-	if len(os.Args) < 2 || os.Args[1] == "--help" || os.Args[1] == "-h" {
-		printUsage()
-		os.Exit(0)
-	}
-
-	if os.Args[1] == "--version" || os.Args[1] == "-v" {
-		fmt.Println(version)
-		os.Exit(0)
-	}
-
-	switch os.Args[1] {
-	case "eval":
-		cmdEval(os.Args[2:])
-	case "logs":
-		cmdLogs(os.Args[2:])
-	case "source":
-		cmdSource(os.Args[2:])
-	case "docs":
-		cmdDocs(os.Args[2:])
-	case "sql":
-		cmdSQL(os.Args[2:])
-	case "schemas":
-		cmdSchemas(os.Args[2:])
-	case "search":
-		cmdSearch(os.Args[2:])
-	case "ash":
-		cmdAsh(os.Args[2:])
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
-		os.Exit(1)
-	}
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func printUsage() {
-	fmt.Print(`tidewave - CLI for Tidewave MCP tools (Elixir/Phoenix runtime introspection)
+func run(args []string, stdout, stderr io.Writer) int {
+	e := env{stdout: stdout, stderr: stderr}
+
+	// Connection flags may also come before the subcommand.
+	args, err := parseGlobalFlags(args, &e.global)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 2
+	}
+
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+		printUsage(stdout)
+		return 0
+	}
+	if args[0] == "--version" || args[0] == "-v" {
+		fmt.Fprintln(stdout, version)
+		return 0
+	}
+
+	cmd := findCommand(args[0])
+	if cmd == nil {
+		fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
+		if hint, ok := removedCommands[args[0]]; ok {
+			fmt.Fprintln(stderr, hint)
+		}
+		fmt.Fprintln(stderr, "Run `tidewave_cli --help` for the list of commands.")
+		return 2
+	}
+	return cmd.run(e, args[1:])
+}
+
+// removedCommands explains commands dropped when Tidewave removed their tools.
+var removedCommands = map[string]string{
+	"search": "Tidewave removed Hex docs search (search_package_docs) in v0.6.0. Search https://hexdocs.pm or use the Hex CLI instead.",
+}
+
+// parseGlobalFlags consumes --host/--port/--path flags that appear before the
+// subcommand and returns the remaining arguments.
+func parseGlobalFlags(args []string, c *conn) ([]string, error) {
+	for len(args) > 0 {
+		if !strings.HasPrefix(args[0], "-") {
+			return args, nil
+		}
+		name, value, hasValue := strings.Cut(trimFlagDashes(args[0]), "=")
+		var target *string
+		switch name {
+		case "host":
+			target = &c.host
+		case "port":
+			target = &c.port
+		case "path":
+			target = &c.path
+		default:
+			return args, nil
+		}
+		if !hasValue {
+			if len(args) < 2 {
+				return nil, fmt.Errorf("flag --%s needs a value", name)
+			}
+			value = args[1]
+			args = args[1:]
+		}
+		*target = value
+		args = args[1:]
+	}
+	return args, nil
+}
+
+func printUsage(w io.Writer) {
+	var b strings.Builder
+	b.WriteString(`tidewave_cli - CLI for Tidewave MCP tools (Elixir/Phoenix runtime introspection)
 
 Usage:
-  tidewave <command> [options]
+  tidewave_cli [connection flags] <command> [flags] [args]
 
 Commands:
-  eval       Evaluate Elixir expression in the running application
-  logs       Fetch recent application logs
-  source     Find source file location for a module or function
-  docs       Look up documentation for a module or function
-  sql        Execute a SQL query via Ecto
-  schemas    List Ecto schemas in the application
-  search     Search Hex package documentation
-  ash        List Ash resources
-
-Global Flags:
+`)
+	for _, c := range commands {
+		fmt.Fprintf(&b, "  %-9s %s\n", c.name, c.summary)
+	}
+	b.WriteString(`
+Connection flags (before or after the command):
   --host     Server host (env: TIDEWAVE_HOST, default: localhost)
   --port     Server port (env: TIDEWAVE_PORT, default: 4000)
   --path     MCP endpoint path (env: TIDEWAVE_PATH, default: /tidewave/mcp)
 
+Run 'tidewave_cli <command> --help' for a command's flags.
+
   -h, --help       Show this help message
   -v, --version    Show version
 `)
+	fmt.Fprint(w, b.String())
 }
