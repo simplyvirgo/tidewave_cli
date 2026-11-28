@@ -53,7 +53,7 @@ func runLive(t *testing.T, args ...string) (stdout, stderr string, code int) {
 	t.Helper()
 	requireServer(t)
 	var out, errOut bytes.Buffer
-	code = run(args, &out, &errOut)
+	code = run(args, noStdin, &out, &errOut)
 	return out.String(), errOut.String(), code
 }
 
@@ -118,6 +118,86 @@ func TestEvalCommandFlagsAfterCode(t *testing.T) {
 	stdout, stderr, code := runLive(t, "eval", "Enum.sum(arguments)", "--args", "[1,2,3]")
 	if code != 0 || strings.TrimSpace(stdout) != "6" {
 		t.Errorf("code=%d stdout=%q stderr=%q, want 6", code, stdout, stderr)
+	}
+}
+
+func TestWrappedEval(t *testing.T) {
+	tests := []struct {
+		name             string
+		args             []string
+		stdin            string
+		wantCode         int
+		wantOut, wantErr string // substrings
+		exactOut         string
+	}{
+		{name: "raise", args: []string{"eval", "x = 1\ny = 2\nraise \"boom\""}, wantCode: 1, wantErr: "tidewave_cli:3"},
+		{name: "compile error", args: []string{"eval", "foo + 1"}, wantCode: 1, wantOut: `undefined variable "foo"`, wantErr: "CompileError"},
+		{name: "exception-looking string", args: []string{"eval", `"** (RuntimeError) fake"`}, exactOut: "\"** (RuntimeError) fake\"\n"},
+		{name: "stdin heredoc", args: []string{"eval", "-"}, stdin: "x = 2\ny = 3\nx * y\n", exactOut: "6\n"},
+		{name: "invalid code never runs", args: []string{"eval", `1); IO.puts("ran"); (2`}, wantCode: 1, wantErr: "SyntaxError", exactOut: ""},
+		{name: "binding is only arguments", args: []string{"eval", "binding()", "--args", "[1]"}, exactOut: "[arguments: [1]]\n"},
+		{name: "hidden result", args: []string{"eval", "IO.puts(File.cwd!()); IEx.dont_display_result()"}, wantOut: "/"},
+		{name: "IO and result", args: []string{"eval", `IO.puts("hi"); 3`}, exactOut: "IO:\n\nhi\n\n\nResult:\n\n3\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requireServer(t)
+			var out, errOut bytes.Buffer
+			code := run(tt.args, strings.NewReader(tt.stdin), &out, &errOut)
+			if code != tt.wantCode || !strings.Contains(out.String(), tt.wantOut) || !strings.Contains(errOut.String(), tt.wantErr) {
+				t.Errorf("code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+			}
+			if tt.exactOut != "" || tt.name == "invalid code never runs" {
+				if out.String() != tt.exactOut {
+					t.Errorf("stdout = %q, want %q", out.String(), tt.exactOut)
+				}
+			}
+			if tt.name == "raise" && strings.Count(errOut.String(), "\n") < 3 {
+				t.Errorf("stacktrace not multi-line: %q", errOut.String())
+			}
+		})
+	}
+}
+
+func TestEvalLimit(t *testing.T) {
+	stdout, stderr, code := runLive(t, "eval", "Enum.to_list(1..200)")
+	if code != 0 || strings.Count(stdout, ",") != 50 {
+		t.Errorf("default limit: code=%d commas=%d stderr=%q", code, strings.Count(stdout, ","), stderr)
+	}
+	stdout, _, _ = runLive(t, "eval", "Enum.to_list(1..200)", "--limit", "infinity")
+	if strings.Count(stdout, ",") != 199 || strings.Contains(stdout, "...") {
+		t.Errorf("--limit infinity: commas=%d", strings.Count(stdout, ","))
+	}
+	stdout, _, _ = runLive(t, "eval", `String.duplicate("a", 5000)`)
+	if !strings.Contains(stdout, `<> ...`) {
+		t.Errorf("default string limit not applied: %d bytes", len(stdout))
+	}
+	stdout, _, _ = runLive(t, "eval", `String.duplicate("a", 5000)`, "--limit", "infinity")
+	if stdout != `"`+strings.Repeat("a", 5000)+"\"\n" {
+		t.Errorf("--limit infinity string: %d bytes", len(stdout))
+	}
+}
+
+func TestEvalPlainMatchesTidewave(t *testing.T) {
+	requireServer(t)
+	for _, code := range []string{"1 + 1", `raise "x"`, `IO.puts("hi"); :ok`} {
+		want, _, err := CallTool(testServerURL, "project_eval", map[string]any{"code": code})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, _, exit := runLive(t, "eval", "--plain", code)
+		if exit != 0 || stdout != withNewline(want) {
+			t.Errorf("%s: exit=%d stdout=%q, want %q", code, exit, stdout, want)
+		}
+	}
+}
+
+func TestSQLStdin(t *testing.T) {
+	requireServer(t)
+	var out, errOut bytes.Buffer
+	code := run([]string{"sql", "-"}, strings.NewReader("SELECT 41 + 1 AS answer\n"), &out, &errOut)
+	if code != 0 || !strings.Contains(out.String(), "42") {
+		t.Errorf("code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
 }
 
@@ -383,7 +463,7 @@ func TestConnectionOverride(t *testing.T) {
 	ln.Close()
 
 	var out, errOut bytes.Buffer
-	code := run([]string{"--host", "127.0.0.1", "--port", port, "eval", "1 + 1"}, &out, &errOut)
+	code := run([]string{"--host", "127.0.0.1", "--port", port, "eval", "1 + 1"}, noStdin, &out, &errOut)
 	if code != 1 || !strings.Contains(errOut.String(), "127.0.0.1:"+port) {
 		t.Errorf("code=%d stderr=%q, want a connection error naming the port", code, errOut.String())
 	}

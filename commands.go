@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // conn holds connection flags. Values left empty fall back to env vars and
@@ -19,15 +20,16 @@ type conn struct {
 }
 
 func (c *conn) register(fs *flag.FlagSet, defaults conn) {
-	fs.StringVar(&c.host, "host", defaults.host, "server host (env: TIDEWAVE_HOST, default: localhost)")
-	fs.StringVar(&c.port, "port", defaults.port, "server port (env: TIDEWAVE_PORT, default: 4000)")
-	fs.StringVar(&c.path, "path", defaults.path, "MCP endpoint path (env: TIDEWAVE_PATH, default: /tidewave/mcp)")
+	fs.StringVar(&c.host, "host", defaults.host, "server host")
+	fs.StringVar(&c.port, "port", defaults.port, "server port")
+	fs.StringVar(&c.path, "path", defaults.path, "MCP endpoint path")
 }
 
 func (c conn) url() string { return resolveServerURL(c.host, c.port, c.path) }
 
 // env is what every command runs with.
 type env struct {
+	stdin          io.Reader
 	stdout, stderr io.Writer
 	global         conn // connection flags given before the subcommand
 }
@@ -36,6 +38,7 @@ type command struct {
 	name    string
 	args    string // positional args, for usage text
 	summary string
+	details string // examples and notes for --help (help.go)
 	run     func(e env, args []string) int
 }
 
@@ -45,15 +48,15 @@ var commands []command
 
 func init() {
 	commands = []command{
-		{"eval", "<code>", "Evaluate Elixir code in the running application", cmdEval},
-		{"logs", "", "Fetch recent application logs", cmdLogs},
-		{"source", "<reference>", "Find the source location of a module, function, or dependency", cmdSource},
-		{"docs", "<reference>", "Look up documentation for a module, function, or callback", cmdDocs},
-		{"sql", "<query>", "Execute a SQL query via Ecto", cmdSQL},
-		{"schemas", "", "List Ecto schemas in the application (runs eval)", cmdSchemas},
-		{"ash", "", "List Ash domains and their resources (runs eval)", cmdAsh},
-		{"tools", "", "List the tools the Tidewave server provides", cmdTools},
-		{"call", "<tool>", "Call any Tidewave tool with JSON arguments", cmdCall},
+		{"eval", "<code>", "Evaluate Elixir code in the running application", evalHelp, cmdEval},
+		{"logs", "", "Fetch recent application logs", logsHelp, cmdLogs},
+		{"source", "<reference>", "Find the source location of a module, function, or dependency", sourceHelp, cmdSource},
+		{"docs", "<reference>", "Look up documentation for a module, function, or callback", docsHelp, cmdDocs},
+		{"sql", "<query>", "Execute a SQL query via Ecto", sqlHelp, cmdSQL},
+		{"schemas", "", "List Ecto schemas in the application (runs eval)", schemasHelp, cmdSchemas},
+		{"ash", "", "List Ash domains and their resources (runs eval)", ashHelp, cmdAsh},
+		{"tools", "", "List the tools the Tidewave server provides", toolsHelp, cmdTools},
+		{"call", "<tool>", "Call any Tidewave tool with JSON arguments", callHelp, cmdCall},
 	}
 }
 
@@ -68,7 +71,8 @@ func findCommand(name string) *command {
 
 func newFlagSet(e env, name string) (*flag.FlagSet, *conn) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(e.stderr)
+	// parseCommand prints parse errors itself, with an "Error:" prefix.
+	fs.SetOutput(io.Discard)
 	// parseCommand prints usage itself: to stdout for --help, stderr otherwise.
 	fs.Usage = func() {}
 	c := &conn{}
@@ -76,17 +80,56 @@ func newFlagSet(e env, name string) (*flag.FlagSet, *conn) {
 	return fs, c
 }
 
-func printCommandUsage(w io.Writer, fs *flag.FlagSet) {
-	cmd := findCommand(fs.Name())
+func usageLine(cmd *command) string {
 	usage := "tidewave_cli " + cmd.name + " [flags]"
 	if cmd.args != "" {
 		usage += " " + cmd.args
 	}
-	fmt.Fprintf(w, "Usage: %s\n\n%s.\n\nFlags:\n", usage, cmd.summary)
-	out := fs.Output()
-	fs.SetOutput(w)
-	fs.PrintDefaults()
-	fs.SetOutput(out)
+	return usage
+}
+
+// printCommandUsage prints a command's full help: its own flags first, then
+// the connection flags on one line, then examples and notes.
+func printCommandUsage(w io.Writer, fs *flag.FlagSet) {
+	cmd := findCommand(fs.Name())
+	fmt.Fprintf(w, "Usage: %s\n\n%s.\n\n", usageLine(cmd), cmd.summary)
+
+	type row struct{ left, usage string }
+	var rows []row
+	width := 0
+	fs.VisitAll(func(f *flag.Flag) {
+		switch f.Name {
+		case "host", "port", "path":
+			return
+		}
+		name, usage := flag.UnquoteUsage(f)
+		left := "--" + f.Name
+		if name != "" {
+			left += " " + name
+		}
+		switch f.DefValue {
+		case "", "0", "false":
+		default:
+			usage += " (default " + f.DefValue + ")"
+		}
+		rows = append(rows, row{left, usage})
+		width = max(width, len(left))
+	})
+	if len(rows) > 0 {
+		fmt.Fprintln(w, "Flags:")
+		for _, r := range rows {
+			fmt.Fprintf(w, "  %-*s  %s\n", width, r.left, r.usage)
+		}
+	}
+	fmt.Fprintln(w, connectionLine)
+	if cmd.details != "" {
+		fmt.Fprintf(w, "\n%s", cmd.details)
+	}
+}
+
+// printShortUsage follows a usage error.
+func printShortUsage(w io.Writer, cmd *command) {
+	fmt.Fprintf(w, "Usage: %s\nRun 'tidewave_cli %s --help' for flags and examples.\n", usageLine(cmd), cmd.name)
 }
 
 // parseArgs parses flags anywhere on the command line (the standard flag
@@ -154,22 +197,57 @@ func parseCommand(e env, fs *flag.FlagSet, args []string, wantPositional int) ([
 		printCommandUsage(e.stdout, fs)
 		return nil, 0, false
 	}
+	cmd := findCommand(fs.Name())
 	if err != nil {
-		// The flag package has already printed the error.
-		fmt.Fprintln(e.stderr)
-		printCommandUsage(e.stderr, fs)
+		fmt.Fprintf(e.stderr, "Error: %v\n", err)
+		printShortUsage(e.stderr, cmd)
 		return nil, 2, false
 	}
 	if len(positionals) != wantPositional {
 		if len(positionals) > wantPositional {
-			fmt.Fprintf(e.stderr, "Error: unexpected argument %q (quote code and queries as a single argument)\n\n", positionals[wantPositional])
+			fmt.Fprintf(e.stderr, "Error: unexpected argument %q (quote code and queries as a single argument)\n", positionals[wantPositional])
 		} else {
-			fmt.Fprintf(e.stderr, "Error: missing %s\n\n", findCommand(fs.Name()).args)
+			fmt.Fprintf(e.stderr, "Error: missing %s\n", cmd.args)
 		}
-		printCommandUsage(e.stderr, fs)
+		printShortUsage(e.stderr, cmd)
 		return nil, 2, false
 	}
 	return positionals, 0, true
+}
+
+// usageError reports an invalid flag value or argument, followed by the
+// short usage, and returns exit code 2.
+func usageError(e env, fs *flag.FlagSet, format string, a ...any) int {
+	fmt.Fprintf(e.stderr, "Error: "+format+"\n", a...)
+	printShortUsage(e.stderr, findCommand(fs.Name()))
+	return 2
+}
+
+// maxStdinBytes bounds input read with "-".
+const maxStdinBytes = 1 << 20 // 1 MB
+
+// readInput returns value, or stdin when value is "-". It rejects empty or
+// whitespace-only input and invalid UTF-8, so nothing is sent for them.
+func readInput(e env, what, value string) (string, error) {
+	source := what
+	if value == "-" {
+		data, err := io.ReadAll(io.LimitReader(e.stdin, maxStdinBytes+1))
+		if err != nil {
+			return "", fmt.Errorf("reading stdin: %v", err)
+		}
+		if len(data) > maxStdinBytes {
+			return "", errors.New("stdin input is larger than the 1 MB limit")
+		}
+		value = string(data)
+		source = what + " on stdin"
+	}
+	if !utf8.ValidString(value) {
+		return "", fmt.Errorf("%s is not valid UTF-8", source)
+	}
+	if strings.TrimSpace(value) == "" {
+		return "", fmt.Errorf("%s is empty", source)
+	}
+	return value, nil
 }
 
 // flagGiven reports whether the flag was set on the command line, so an
@@ -242,39 +320,11 @@ func evalHTTPTimeout(evalTimeoutMS int) time.Duration {
 	return t
 }
 
-func cmdEval(e env, args []string) int {
-	fs, c := newFlagSet(e, "eval")
-	argsJSON := fs.String("args", "", "arguments as a JSON array, available to the code as the arguments variable")
-	timeout := fs.Int("timeout", 0, "evaluation timeout in milliseconds (server default: 30000)")
-	pos, code, ok := parseCommand(e, fs, args, 1)
-	if !ok {
-		return code
-	}
-
-	arguments := map[string]any{"code": pos[0]}
-	if flagGiven(fs, "args") {
-		parsed, err := parseJSONArray("args", *argsJSON)
-		if err != nil {
-			fmt.Fprintf(e.stderr, "Error: %v\n", err)
-			return 2
-		}
-		arguments["arguments"] = parsed
-	}
-	if *timeout < 0 || *timeout > maxTimeoutMS {
-		fmt.Fprintf(e.stderr, "Error: --timeout must be between 0 and %d milliseconds\n", maxTimeoutMS)
-		return 2
-	}
-	if *timeout > 0 {
-		arguments["timeout"] = *timeout
-	}
-	return runTool(e, c, "project_eval", arguments, evalHTTPTimeout(*timeout))
-}
-
 func cmdLogs(e env, args []string) int {
 	fs, c := newFlagSet(e, "logs")
-	tail := fs.Int("tail", 20, "number of log entries to return from the end of the log")
-	grep := fs.String("grep", "", "filter logs by a case-insensitive regular expression")
-	level := fs.String("level", "", "filter by level: emergency, alert, critical, error, warning, notice, info, debug")
+	tail := fs.Int("tail", 20, "return the last `n` log entries")
+	grep := fs.String("grep", "", "only entries matching this case-insensitive `regex`")
+	level := fs.String("level", "", "only entries at this `level`: emergency, alert, critical, error, warning, notice, info, debug")
 	if _, code, ok := parseCommand(e, fs, args, 0); !ok {
 		return code
 	}
@@ -309,19 +359,22 @@ func cmdDocs(e env, args []string) int {
 
 func cmdSQL(e env, args []string) int {
 	fs, c := newFlagSet(e, "sql")
-	argsJSON := fs.String("args", "", "query parameters as a JSON array ($1, $2... in PostgreSQL)")
-	repo := fs.String("repo", "", "Ecto repo module (default: the first configured repo)")
+	argsJSON := fs.String("args", "", "query parameters as a JSON `array`, for $1, $2... (PostgreSQL) or ? (MySQL)")
+	repo := fs.String("repo", "", "Ecto repo `module` (default: the first configured repo)")
 	pos, code, ok := parseCommand(e, fs, args, 1)
 	if !ok {
 		return code
 	}
 
-	arguments := map[string]any{"query": pos[0]}
+	query, err := readInput(e, "query", pos[0])
+	if err != nil {
+		return usageError(e, fs, "%v", err)
+	}
+	arguments := map[string]any{"query": query}
 	if flagGiven(fs, "args") {
 		parsed, err := parseJSONArray("args", *argsJSON)
 		if err != nil {
-			fmt.Fprintf(e.stderr, "Error: %v\n", err)
-			return 2
+			return usageError(e, fs, "%v", err)
 		}
 		arguments["arguments"] = parsed
 	}
@@ -349,7 +402,7 @@ func cmdAsh(e env, args []string) int {
 
 func cmdTools(e env, args []string) int {
 	fs, c := newFlagSet(e, "tools")
-	asJSON := fs.Bool("json", false, "print the full tools/list result as JSON")
+	asJSON := fs.Bool("json", false, "print the full tools/list result as JSON, with descriptions")
 	if _, code, ok := parseCommand(e, fs, args, 0); !ok {
 		return code
 	}
@@ -411,22 +464,27 @@ func cmdTools(e env, args []string) int {
 
 func cmdCall(e env, args []string) int {
 	fs, c := newFlagSet(e, "call")
-	argsJSON := fs.String("json", "{}", "tool arguments as a JSON object")
+	argsJSON := fs.String("json", "{}", "tool arguments as a JSON `object`, or - to read it from stdin")
 	raw := fs.Bool("raw", false, "print the full MCP result as JSON, including non-text content")
-	timeout := fs.Int("timeout", int(defaultHTTPTimeout/time.Millisecond), "how long to wait for the server, in milliseconds")
+	timeout := fs.Int("timeout", int(defaultHTTPTimeout/time.Millisecond), "how long to wait for the server, in `ms`")
 	pos, code, ok := parseCommand(e, fs, args, 1)
 	if !ok {
 		return code
 	}
 
+	input := *argsJSON
+	if input == "-" {
+		var err error
+		if input, err = readInput(e, "--json", "-"); err != nil {
+			return usageError(e, fs, "%v", err)
+		}
+	}
 	var arguments map[string]any
-	if err := decodeJSONStrict(*argsJSON, &arguments); err != nil || arguments == nil {
-		fmt.Fprintln(e.stderr, "Error: --json must be a JSON object, e.g. '{\"code\": \"1 + 1\"}'")
-		return 2
+	if err := decodeJSONStrict(input, &arguments); err != nil || arguments == nil {
+		return usageError(e, fs, "--json must be a JSON object, e.g. '{\"code\": \"1 + 1\"}'")
 	}
 	if *timeout <= 0 || *timeout > maxTimeoutMS {
-		fmt.Fprintf(e.stderr, "Error: --timeout must be between 1 and %d milliseconds\n", maxTimeoutMS)
-		return 2
+		return usageError(e, fs, "--timeout must be between 1 and %d milliseconds", maxTimeoutMS)
 	}
 
 	result, err := CallToolResult(c.url(), pos[0], arguments, time.Duration(*timeout)*time.Millisecond)

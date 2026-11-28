@@ -44,6 +44,9 @@ func fakeServer(t *testing.T, status int, contentType, body string) (*httptest.S
 	return srv, &calls
 }
 
+// noStdin is an empty stdin for commands that don't read it.
+var noStdin = strings.NewReader("")
+
 func textResult(text string, isError bool) string {
 	b, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1,
@@ -61,7 +64,7 @@ func runFake(t *testing.T, srv *httptest.Server, args ...string) (string, string
 	u, _ := url.Parse(srv.URL)
 	var out, errOut bytes.Buffer
 	full := append([]string{"--host", u.Hostname(), "--port", u.Port(), "--path", "/tidewave/mcp"}, args...)
-	code := run(full, &out, &errOut)
+	code := run(full, noStdin, &out, &errOut)
 	return out.String(), errOut.String(), code
 }
 
@@ -207,16 +210,18 @@ func TestGlobalFlagsBeforeCommand(t *testing.T) {
 }
 
 func TestEvalCommandSendsFlagsAfterCode(t *testing.T) {
-	srv, calls := fakeServer(t, 200, "application/json", textResult("6", false))
+	srv, calls := fakeServer(t, 200, "application/json", textResult(evalJSON("6", true), false))
 	stdout, stderr, code := runFake(t, srv, "eval", "Enum.sum(arguments)", "--args", "[1,2,3]", "--timeout", "90000")
 	if code != 0 || stdout != "6\n" {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	args := (*calls)[0].Params["arguments"].(map[string]any)
-	if args["code"] != "Enum.sum(arguments)" || args["timeout"] != float64(90000) {
+	if args["code"] != evalWrapperCode("50") || args["json"] != true || args["timeout"] != float64(90000) {
 		t.Errorf("arguments = %v", args)
 	}
-	if got := args["arguments"].([]any); len(got) != 3 {
+	// The user's code travels as data, ahead of the user's --args.
+	got := args["arguments"].([]any)
+	if len(got) != 4 || got[0] != "Enum.sum(arguments)" || got[1] != float64(1) || got[3] != float64(3) {
 		t.Errorf("arguments.arguments = %v", got)
 	}
 }
@@ -225,7 +230,7 @@ func TestLocalFlagOverridesGlobal(t *testing.T) {
 	srv, calls := fakeServer(t, 200, "application/json", textResult("ok", false))
 	u, _ := url.Parse(srv.URL)
 	var out, errOut bytes.Buffer
-	code := run([]string{"--port", "1", "--host", u.Hostname(), "logs", "--port", u.Port()}, &out, &errOut)
+	code := run([]string{"--port", "1", "--host", u.Hostname(), "logs", "--port", u.Port()}, noStdin, &out, &errOut)
 	if code != 0 || len(*calls) != 1 {
 		t.Errorf("code=%d calls=%d stderr=%q", code, len(*calls), errOut.String())
 	}
@@ -249,7 +254,7 @@ func TestToolErrorExitCode(t *testing.T) {
 
 func TestRemovedSearchCommand(t *testing.T) {
 	var out, errOut bytes.Buffer
-	code := run([]string{"search", "genserver"}, &out, &errOut)
+	code := run([]string{"search", "genserver"}, noStdin, &out, &errOut)
 	if code != 2 || !strings.Contains(errOut.String(), "removed Hex docs search") {
 		t.Errorf("code=%d stderr=%q", code, errOut.String())
 	}
@@ -257,7 +262,7 @@ func TestRemovedSearchCommand(t *testing.T) {
 
 func TestUsageListsOnlyCurrentCommands(t *testing.T) {
 	var out bytes.Buffer
-	run([]string{"--help"}, &out, io.Discard)
+	run([]string{"--help"}, noStdin, &out, io.Discard)
 	usage := out.String()
 	for _, c := range commands {
 		if !strings.Contains(usage, "  "+c.name+" ") {
@@ -484,7 +489,7 @@ func TestCommandHTTPTimeouts(t *testing.T) {
 func TestCommandHelp(t *testing.T) {
 	for _, c := range commands {
 		var out, errOut bytes.Buffer
-		code := run([]string{c.name, "--help"}, &out, &errOut)
+		code := run([]string{c.name, "--help"}, noStdin, &out, &errOut)
 		if code != 0 || !strings.Contains(out.String(), "Usage: tidewave_cli "+c.name) || errOut.Len() != 0 {
 			t.Errorf("%s --help: code=%d stdout=%q stderr=%q", c.name, code, out.String(), errOut.String())
 		}
@@ -493,7 +498,7 @@ func TestCommandHelp(t *testing.T) {
 
 func TestMissingPositional(t *testing.T) {
 	var out, errOut bytes.Buffer
-	code := run([]string{"source"}, &out, &errOut)
+	code := run([]string{"source"}, noStdin, &out, &errOut)
 	if code != 2 || !strings.Contains(errOut.String(), "Error: missing <reference>") {
 		t.Errorf("code=%d stderr=%q", code, errOut.String())
 	}
@@ -501,8 +506,8 @@ func TestMissingPositional(t *testing.T) {
 
 func TestUnknownFlag(t *testing.T) {
 	var out, errOut bytes.Buffer
-	code := run([]string{"logs", "--nope"}, &out, &errOut)
-	if code != 2 || !strings.Contains(errOut.String(), "flag provided but not defined") || !strings.Contains(errOut.String(), "Usage:") {
+	code := run([]string{"logs", "--nope"}, noStdin, &out, &errOut)
+	if code != 2 || !strings.HasPrefix(errOut.String(), "Error: flag provided but not defined") || !strings.Contains(errOut.String(), "Usage:") {
 		t.Errorf("code=%d stderr=%q", code, errOut.String())
 	}
 }
@@ -515,13 +520,13 @@ func TestEnvFallbackAndFlagPrecedence(t *testing.T) {
 	t.Setenv("TIDEWAVE_PORT", u.Port())
 	t.Setenv("TIDEWAVE_PATH", "/tidewave/mcp")
 	var out, errOut bytes.Buffer
-	if code := run([]string{"logs"}, &out, &errOut); code != 0 || len(*calls) != 1 {
+	if code := run([]string{"logs"}, noStdin, &out, &errOut); code != 0 || len(*calls) != 1 {
 		t.Fatalf("env: code=%d calls=%d stderr=%q", code, len(*calls), errOut.String())
 	}
 
 	// A flag beats the env var.
 	t.Setenv("TIDEWAVE_PORT", "1")
-	if code := run([]string{"logs", "--port", u.Port()}, &out, &errOut); code != 0 || len(*calls) != 2 {
+	if code := run([]string{"logs", "--port", u.Port()}, noStdin, &out, &errOut); code != 0 || len(*calls) != 2 {
 		t.Errorf("flag over env: code=%d calls=%d stderr=%q", code, len(*calls), errOut.String())
 	}
 }
@@ -564,5 +569,210 @@ func TestOversizedResponse(t *testing.T) {
 	_, _, err := CallTool(srv.URL, "project_eval", nil)
 	if err == nil || !strings.Contains(err.Error(), "larger than the 10 MB limit") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// runFakeStdin is runFake with the given stdin.
+func runFakeStdin(t *testing.T, srv *httptest.Server, stdin string, args ...string) (string, string, int) {
+	t.Helper()
+	u, _ := url.Parse(srv.URL)
+	var out, errOut bytes.Buffer
+	full := append([]string{"--host", u.Hostname(), "--port", u.Port(), "--path", "/tidewave/mcp"}, args...)
+	code := run(full, strings.NewReader(stdin), &out, &errOut)
+	return out.String(), errOut.String(), code
+}
+
+func wrappedEvalJSON(result any, success bool, stdout string) string {
+	b, _ := json.Marshal(map[string]any{"result": result, "success": success, "stdout": stdout, "stderr": ""})
+	return string(b)
+}
+
+func TestStdinInput(t *testing.T) {
+	srv, calls := fakeServer(t, 200, "application/json", textResult(wrappedEvalJSON("6", true, ""), false))
+
+	code := "x = 2\ny = 3\nx * y\n"
+	if stdout, stderr, exit := runFakeStdin(t, srv, code, "eval", "-"); exit != 0 || stdout != "6\n" {
+		t.Fatalf("eval -: exit=%d stdout=%q stderr=%q", exit, stdout, stderr)
+	}
+	if got := (*calls)[0].Params["arguments"].(map[string]any)["arguments"].([]any)[0]; got != code {
+		t.Errorf("eval - sent %q", got)
+	}
+
+	runFakeStdin(t, srv, "SELECT 1\n", "sql", "-")
+	if got := (*calls)[1].Params["arguments"].(map[string]any)["query"]; got != "SELECT 1\n" {
+		t.Errorf("sql - sent %q", got)
+	}
+
+	runFakeStdin(t, srv, `{"tail": 3}`, "call", "get_logs", "--json", "-")
+	if got := (*calls)[2].Params["arguments"].(map[string]any)["tail"]; got != float64(3) {
+		t.Errorf("call --json - sent %v", (*calls)[2].Params)
+	}
+
+	exactlyMax := strings.Repeat("1", maxStdinBytes)
+	if _, stderr, exit := runFakeStdin(t, srv, exactlyMax, "eval", "-"); exit != 0 {
+		t.Errorf("1 MB of stdin: exit=%d stderr=%q", exit, stderr)
+	}
+	sent := len(*calls)
+
+	for _, tt := range []struct {
+		name, stdin, want string
+		args              []string
+	}{
+		{"empty", "", "code on stdin is empty", []string{"eval", "-"}},
+		{"whitespace", " \n\t\n", "code on stdin is empty", []string{"eval", "-"}},
+		{"invalid utf-8", "\xff\xfe", "not valid UTF-8", []string{"eval", "-"}},
+		{"over 1 MB", exactlyMax + "1", "larger than the 1 MB limit", []string{"eval", "-"}},
+		{"sql empty", "", "query on stdin is empty", []string{"sql", "-"}},
+		{"sql over 1 MB", exactlyMax + "1", "larger than the 1 MB limit", []string{"sql", "-"}},
+		{"call over 1 MB", exactlyMax + "1", "larger than the 1 MB limit", []string{"call", "get_logs", "--json", "-"}},
+		{"call empty", "", "--json on stdin is empty", []string{"call", "get_logs", "--json", "-"}},
+		{"call invalid utf-8", "\xff", "not valid UTF-8", []string{"call", "get_logs", "--json", "-"}},
+		{"call not an object", "[1]", "must be a JSON object", []string{"call", "get_logs", "--json", "-"}},
+		{"blank code", "", "code is empty", []string{"eval", "  "}},
+		{"blank query", "", "query is empty", []string{"sql", ""}},
+	} {
+		_, stderr, exit := runFakeStdin(t, srv, tt.stdin, tt.args...)
+		if exit != 2 || !strings.Contains(stderr, tt.want) {
+			t.Errorf("%s: exit=%d stderr=%q", tt.name, exit, stderr)
+		}
+	}
+	if len(*calls) != sent {
+		t.Errorf("made %d requests for invalid input", len(*calls)-sent)
+	}
+}
+
+func TestWrappedEvalOutput(t *testing.T) {
+	trace := "** (RuntimeError) boom\n    (tidewave 0.9.2) tidewave_cli:3: Tidewave.MCP.Tools.Eval.env/0\n    (elixir) lib/code.ex:649: Code.validated_eval_string/4\n"
+	tests := []struct {
+		name, body, wantOut, wantErr string
+		wantCode                     int
+	}{
+		{"value", textResult(wrappedEvalJSON("2", true, ""), false), "2\n", "", 0},
+		{"value with IO", textResult(wrappedEvalJSON(":ok", true, "hi\n"), false), "IO:\n\nhi\n\n\nResult:\n\n:ok\n", "", 0},
+		{"hidden result", textResult(wrappedEvalJSON(nil, true, "docs\n"), false), "docs\n", "", 0},
+		{"hidden result, IO without newline", textResult(wrappedEvalJSON(nil, true, "a"), false), "a\n", "", 0},
+		{"hidden result, no IO", textResult(wrappedEvalJSON(nil, true, ""), false), "", "", 0},
+		{"exception-looking string", textResult(wrappedEvalJSON(`"** (RuntimeError) fake"`, true, ""), false), "\"** (RuntimeError) fake\"\n", "", 0},
+		{"raise", textResult(wrappedEvalJSON(trace, false, "before\n"), false), "before\n", trace, 1},
+		{"tool error", textResult("Evaluation timed out after 50 milliseconds.", true), "", "timed out", 1},
+		{"plain text", textResult("2", false), "", "unexpected response from project_eval; retry with --plain", 1},
+		{"no success", textResult(`{"result":"2"}`, false), "", "retry with --plain", 1},
+		{"non-string result", textResult(`{"result":2,"success":true}`, false), "", "retry with --plain", 1},
+		{"failure without result", textResult(`{"result":null,"success":false}`, false), "", "retry with --plain", 1},
+		{"null success", textResult(`{"result":"2","success":null}`, false), "", "retry with --plain", 1},
+		{"null stdout", textResult(`{"result":"2","success":true,"stdout":null}`, false), "", "retry with --plain", 1},
+		{"numeric stdout", textResult(`{"result":"2","success":true,"stdout":1}`, false), "", "retry with --plain", 1},
+	}
+	for _, tt := range tests {
+		srv, calls := fakeServer(t, 200, "application/json", tt.body)
+		stdout, stderr, code := runFake(t, srv, "eval", "x")
+		if code != tt.wantCode || stdout != tt.wantOut || !strings.Contains(stderr, tt.wantErr) {
+			t.Errorf("%s: code=%d stdout=%q stderr=%q", tt.name, code, stdout, stderr)
+		}
+		if len(*calls) != 1 {
+			t.Errorf("%s: made %d requests, want 1 (never retry)", tt.name, len(*calls))
+		}
+	}
+}
+
+func TestEvalLimitAndPlain(t *testing.T) {
+	srv, calls := fakeServer(t, 200, "application/json", textResult(wrappedEvalJSON("[]", true, ""), false))
+
+	runFake(t, srv, "eval", "x", "--limit", "200")
+	if code := (*calls)[0].Params["arguments"].(map[string]any)["code"].(string); !strings.Contains(code, "limit: 200, pretty: true") || strings.Contains(code, "printable_limit") {
+		t.Errorf("--limit 200 wrapper: %s", code)
+	}
+	runFake(t, srv, "eval", "x", "--limit", "+05")
+	if code := (*calls)[1].Params["arguments"].(map[string]any)["code"].(string); !strings.Contains(code, "limit: 5, pretty: true") {
+		t.Errorf("--limit +05 not canonical: %s", code)
+	}
+	*calls = (*calls)[:1]
+	runFake(t, srv, "eval", "x", "--limit", "infinity")
+	if code := (*calls)[1].Params["arguments"].(map[string]any)["code"].(string); !strings.Contains(code, "limit: :infinity, printable_limit: :infinity") {
+		t.Errorf("--limit infinity wrapper: %s", code)
+	}
+
+	// --plain sends the code as is, without json, and prints Tidewave's text.
+	plainSrv, plainCalls := fakeServer(t, 200, "application/json", textResult(`"** (RuntimeError) x"`, false))
+	stdout, _, code := runFake(t, plainSrv, "eval", "--plain", `raise "x"`, "--args", "[1]")
+	args := (*plainCalls)[0].Params["arguments"].(map[string]any)
+	if code != 0 || stdout != "\"** (RuntimeError) x\"\n" || args["code"] != `raise "x"` || args["json"] != nil || len(args["arguments"].([]any)) != 1 {
+		t.Errorf("--plain: code=%d stdout=%q arguments=%v", code, stdout, args)
+	}
+
+	n := len(*calls)
+	for _, bad := range [][]string{
+		{"eval", "x", "--plain", "--limit", "10"},
+		{"eval", "x", "--limit", "0"},
+		{"eval", "x", "--limit", "-1"},
+		{"eval", "x", "--limit", "lots"},
+		{"eval", "x", "--limit", ""},
+	} {
+		if _, stderr, code := runFake(t, srv, bad...); code != 2 || !strings.Contains(stderr, "--limit") {
+			t.Errorf("%v: code=%d stderr=%q", bad, code, stderr)
+		}
+	}
+	if len(*calls) != n {
+		t.Errorf("made %d requests for invalid --limit", len(*calls)-n)
+	}
+}
+
+func TestCommandHelpContents(t *testing.T) {
+	for _, c := range commands {
+		var out bytes.Buffer
+		run([]string{c.name, "--help"}, noStdin, &out, io.Discard)
+		help := out.String()
+		for _, want := range []string{"Examples:\n  tidewave_cli", connectionLine} {
+			if !strings.Contains(help, want) {
+				t.Errorf("%s --help is missing %q:\n%s", c.name, want, help)
+			}
+		}
+		if strings.Contains(help, "\n  -host") || strings.Contains(help, "TIDEWAVE_HOST, default") {
+			t.Errorf("%s --help lists connection flags in full:\n%s", c.name, help)
+		}
+	}
+	var out bytes.Buffer
+	run([]string{"eval", "--help"}, noStdin, &out, io.Discard)
+	// The heredoc example must work when pasted: its delimiter at column one.
+	for _, want := range []string{"  --args array", "  --limit n", "  --plain", "  --timeout ms", "tidewave_cli:<N>", "<<'EOF'\n", "\nEOF\n"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("eval --help is missing %q:\n%s", want, out.String())
+		}
+	}
+
+	out.Reset()
+	run([]string{"--help"}, noStdin, &out, io.Discard)
+	if !strings.Contains(out.String(), "Examples:") || !strings.Contains(out.String(), "Exit codes:") {
+		t.Errorf("top-level help:\n%s", out.String())
+	}
+}
+
+func TestHelpCommand(t *testing.T) {
+	var viaHelp, viaFlag bytes.Buffer
+	run([]string{"help", "eval"}, noStdin, &viaHelp, io.Discard)
+	run([]string{"eval", "--help"}, noStdin, &viaFlag, io.Discard)
+	if viaHelp.String() != viaFlag.String() {
+		t.Errorf("help eval = %q", viaHelp.String())
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"help", "evla"}, noStdin, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "unknown command: evla") {
+		t.Errorf("help evla: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+}
+
+func TestUsageErrorsAreShort(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := run([]string{"eval"}, noStdin, &out, &errOut)
+	want := "Error: missing <code>\nUsage: tidewave_cli eval [flags] <code>\nRun 'tidewave_cli eval --help' for flags and examples.\n"
+	if code != 2 || errOut.String() != want || out.Len() != 0 {
+		t.Errorf("code=%d stderr=%q", code, errOut.String())
+	}
+
+	// Invalid values get the same short usage after the error.
+	errOut.Reset()
+	code = run([]string{"eval", "1", "--limit", "0"}, noStdin, &out, &errOut)
+	want = "Error: --limit must be a positive integer or infinity, got \"0\"\nUsage: tidewave_cli eval [flags] <code>\nRun 'tidewave_cli eval --help' for flags and examples.\n"
+	if code != 2 || errOut.String() != want {
+		t.Errorf("semantic error: code=%d stderr=%q", code, errOut.String())
 	}
 }

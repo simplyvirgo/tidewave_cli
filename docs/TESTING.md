@@ -27,7 +27,7 @@ To fail instead of skip when the server is unreachable:
 TIDEWAVE_REQUIRE_SERVER=1 go test -v
 ```
 
-The integration tests evaluate harmless code, run `SELECT` queries, read docs and source locations, and write one `Logger.info` marker line to the app's log.
+The integration tests evaluate harmless code, run `SELECT` queries, read docs and source locations, and write one `Logger.info` marker line to the app's log. If the app's code doesn't compile, its server can return errors or stale results and these tests fail; run `mix compile` in the app first.
 
 ## What's Covered
 
@@ -38,9 +38,13 @@ The integration tests evaluate harmless code, run `SELECT` queries, read docs an
 | `TestEvalCommandSendsFlagsAfterCode`, `TestJSONArrayArgsStrict`, `TestEmptyArgsRejected`, `TestEvalHTTPTimeout`, `TestCommandHTTPTimeouts`, `TestTimeoutValidation`, `TestToolErrorExitCode` | Eval/SQL payloads, exact large integers, strict JSON, HTTP timeouts per command, timeout bounds, exit codes |
 | `TestCallCommand`, `TestCallRejectsNonObjectJSON`, `TestCallRawToolError`, `TestToolsCommand`, `TestToolsJSON` | `call` and `tools` commands |
 | `TestSchemasCommandSendsSnippet`, `TestAshCommandSendsSnippet`, `TestSnippetCommandErrors`, `TestSnippetOutput` | `schemas`/`ash` snippet payloads, error paths and output parsing |
+| `TestWrappedEvalOutput`, `TestEvalLimitAndPlain`, `TestStdinInput` | Wrapped eval output and exit codes, rejected responses with no retry, `--limit`, `--plain` payloads, stdin input and its limits |
+| `TestCommandHelpContents`, `TestUsageErrorsAreShort` | Per-command help (flags, connection line, examples), top-level help, short usage errors |
 | `TestCommandHelp`, `TestMissingPositional`, `TestUnknownFlag`, `TestEnvFallbackAndFlagPrecedence`, `TestTruncateKeepsUTF8Valid`, `TestTripleDashNotAGlobalFlag` | Help output, usage errors, env vars, error truncation |
 | `TestRemovedSearchCommand`, `TestUsageListsOnlyCurrentCommands` | Removed commands stay out of the help text |
-| `TestEval`, `TestEvalCommandFlagsAfterCode` | Live eval: arguments, timeout, exceptions, server-side timeout |
+| `TestEval`, `TestEvalCommandFlagsAfterCode` | Live `project_eval`: arguments, timeout, exceptions, server-side timeout |
+| `TestWrappedEval` | Live wrapped eval: exit 1 and `tidewave_cli:<line>` on raise, compile errors, exception-looking strings, stdin, invalid code never runs, binding, hidden result, IO format |
+| `TestEvalLimit`, `TestEvalPlainMatchesTidewave`, `TestSQLStdin` | `--limit` on lists and long strings, `--plain` equals raw `project_eval`, `sql -` |
 | `TestLogs` | Default tail, grep filtering, level filtering |
 | `TestSourceLocation` | Dependency module, `dep:` reference, stdlib rejection |
 | `TestDocs` | Module docs, function/arity docs |
@@ -64,4 +68,4 @@ Common breaking changes:
 - Parameter renamed or its type changed (`Invalid arguments for tool`)
 - New required parameters added
 - Endpoint path changed (e.g. `/tidewave/mcp` → `/mcp`)
-- `project_eval` stops accepting `json: true`, which `schemas` and `ash` rely on (they report `unexpected project_eval output`)
+- `project_eval` stops accepting `json: true`, which `eval`, `schemas` and `ash` rely on (`eval` reports `unexpected response from project_eval; retry with --plain`, the others `unexpected project_eval output`)

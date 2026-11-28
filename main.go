@@ -7,14 +7,14 @@ import (
 	"strings"
 )
 
-var version = "0.2.0"
+var version = "0.3.0"
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
-	e := env{stdout: stdout, stderr: stderr}
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	e := env{stdin: stdin, stdout: stdout, stderr: stderr}
 
 	// Connection flags may also come before the subcommand.
 	args, err := parseGlobalFlags(args, &e.global)
@@ -23,6 +23,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	// "help <command>" is the same as "<command> --help"; an unknown
+	// command then gets the unknown-command error below.
+	if len(args) == 2 && args[0] == "help" {
+		args = []string{args[1], "--help"}
+	}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
 		printUsage(stdout)
 		return 0
@@ -83,7 +88,7 @@ func parseGlobalFlags(args []string, c *conn) ([]string, error) {
 
 func printUsage(w io.Writer) {
 	var b strings.Builder
-	b.WriteString(`tidewave_cli - CLI for Tidewave MCP tools (Elixir/Phoenix runtime introspection)
+	b.WriteString(`tidewave_cli - command line client for Tidewave, the MCP server inside a running Phoenix app
 
 Usage:
   tidewave_cli [connection flags] <command> [flags] [args]
@@ -95,14 +100,23 @@ Commands:
 	}
 	b.WriteString(`
 Connection flags (before or after the command):
-  --host     Server host (env: TIDEWAVE_HOST, default: localhost)
-  --port     Server port (env: TIDEWAVE_PORT, default: 4000)
-  --path     MCP endpoint path (env: TIDEWAVE_PATH, default: /tidewave/mcp)
+  --host     server host (env TIDEWAVE_HOST, default localhost)
+  --port     server port (env TIDEWAVE_PORT, default 4000)
+  --path     MCP endpoint path (env TIDEWAVE_PATH, default /tidewave/mcp)
 
-Run 'tidewave_cli <command> --help' for a command's flags.
+Examples:
+  export TIDEWAVE_PORT=4001
+  tidewave_cli eval 'Enum.sum(arguments)' --args '[1, 2, 3]'
+  tidewave_cli source MyApp.Accounts.get_user/1
+  tidewave_cli sql 'SELECT id::text, email FROM users LIMIT 5'
+  tidewave_cli logs --level error --tail 50
 
-  -h, --help       Show this help message
-  -v, --version    Show version
+Exit codes: 0 success, 1 tool/server/connection error (eval: the code raised), 2 usage error.
+
+Run 'tidewave_cli <command> --help' for a command's flags, examples and notes.
+
+  -h, --help       show this help
+  -v, --version    show the version
 `)
 	fmt.Fprint(w, b.String())
 }

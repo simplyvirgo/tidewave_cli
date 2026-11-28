@@ -55,7 +55,9 @@ Then restart Codex so it refreshes skill discovery. Detailed steps: [`.codex/INS
 tidewave_cli [connection flags] <command> [flags] <arg>
 ```
 
-Flags can go before or after the argument. Quote code and queries as a single argument; put `--` before an argument that starts with `-`.
+Flags can go before or after the argument. Quote code and queries as a single argument; put `--` before an argument that starts with `-`. Pass `-` as the code or query (`eval -`, `sql -`, `call --json -`) to read it from stdin, up to 1 MB.
+
+`tidewave_cli <command> --help` prints the command's flags, examples and notes.
 
 ### Commands
 
@@ -94,10 +96,20 @@ The CLI waits 60 seconds for a response. `eval --timeout <ms>` waits for the eva
 | Code | Meaning |
 |------|---------|
 | `0` | Success |
-| `1` | Tool error, server error or connection failure (message on stderr) |
+| `1` | The evaluated code raised, or a tool error, server error or connection failure (message on stderr) |
 | `2` | Usage error |
 
-`eval` exits `0` when the evaluated code raises: the formatted exception is the result, as Tidewave returns it.
+### How `eval` works
+
+`eval` sends your code to `project_eval` as data inside a small wrapper that evaluates it with `Code.eval_string`, using Tidewave's own environment (IEx helpers included), and asks Tidewave for a structured result (`json: true`). That lets the CLI report failures reliably:
+
+- If the code raises, throws or fails to compile, `eval` exits 1, prints the exception and stacktrace to stderr and keeps any earlier output on stdout. A returned string that only looks like an exception still exits 0.
+- Stacktraces and diagnostics name your code as `tidewave_cli:<line>`.
+- The binding is just `arguments`, from `--args`.
+- Output matches Tidewave's: the inspected result, or `IO:` and `Result:` sections when the code printed something. Inspection uses Tidewave's defaults (50 items, 4096-character strings); `--limit <n>` changes the item limit and `--limit infinity` lifts both.
+- `__ENV__.file` is `"tidewave_cli"` and `__DIR__` is `"."`; use `File.cwd!()` for the app's directory.
+
+`eval --plain` sends the code unwrapped, exactly as `project_eval` would get it, and prints Tidewave's text with the app's own `inspect_opts`; it exits 0 when the code raises. `call project_eval` is never wrapped.
 
 ### Examples
 
@@ -107,6 +119,12 @@ tidewave_cli eval 'Enum.sum(1..100)'
 
 # Evaluate with arguments
 tidewave_cli eval 'Enum.map(arguments, &(&1 * 2))' --args '[1,2,3]'
+
+# Multi-line code from stdin, with no inspect limits
+tidewave_cli eval --limit infinity - <<'EOF'
+MyApp.Repo.all(MyApp.Accounts.User)
+|> Enum.map(& &1.email)
+EOF
 
 # Get recent error logs
 tidewave_cli logs --tail 50 --level error
