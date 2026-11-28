@@ -57,7 +57,7 @@ The integration tests evaluate harmless code, run `SELECT` queries, read docs an
 
 ## Tidewave Compatibility Check
 
-If tests start failing after a Tidewave update, compare the server's tools with the mapping in `CLAUDE.md`:
+If tests start failing after a Tidewave update, compare the server's tools with the mapping in `AGENTS.md`:
 
 ```sh
 tidewave_cli tools
